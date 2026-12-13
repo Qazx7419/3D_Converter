@@ -37,6 +37,7 @@ from output_path_utils import ensure_required_extension, next_available_variant
 from preset_options import preset_options_for_encoder, recommended_preset
 from quality_value_help import build_quality_field_help, apply_quality_field_state
 from test_interval import parse_test_interval
+from video_metadata import get_video_frame_rate, format_frame_rate
 
 
 def load_project_version():
@@ -1380,6 +1381,7 @@ class App(ctk.CTk):
             duration = float(data.get("format", {}).get("duration", 0))
             bitrate_bps = int(data.get("format", {}).get("bit_rate", 0) or 0)
             bitrate = bitrate_bps // 1000  # кбит/с
+            frame_rate = get_video_frame_rate(video_stream)
 
             # Определяем тип 3D
             video_type = self.detect_3d_type(
@@ -1397,6 +1399,7 @@ class App(ctk.CTk):
                 "duration": duration,
                 "bitrate": bitrate,
                 "bitrate_bps": bitrate_bps,
+                "fps": frame_rate,
                 "type": video_type,
                 "codec": video_stream.get("codec_name", "unknown")
             }
@@ -2467,9 +2470,11 @@ class App(ctk.CTk):
         minutes = int(info["duration"] // 60)
         seconds = int(info["duration"] % 60)
 
+        fps_value = format_frame_rate(info.get("fps"))
         text = (
             f"Разрешение:     {info['width']} × {info['height']}\n"
             f"Длительность:   {minutes} мин {seconds} сек\n"
+            f"FPS:            {fps_value} кадр/с\n"
             f"Битрейт:        {info['bitrate']} кбит/с\n"
             f"Кодек:          {info['codec']}\n"
             f"Тип видео:      {info['type']}"

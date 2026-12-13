@@ -66,6 +66,13 @@ class EncodingProfileTests(unittest.TestCase):
         self.assertIn("21", plan.command)
         self.assertIn("p5", plan.command)
 
+    def test_nvenc_uses_automatic_h264_level_for_high_fps_sources(self):
+        with patch("encoding_profiles._ffmpeg_supports_filter", return_value=True):
+            plan = self.plan("full_sbs_to_half_sbs", "nvenc")
+        # Do not cap the output to Level 4.1 or force a fixed output FPS.
+        self.assertNotIn("-level", plan.command)
+        self.assertNotIn("-r", plan.command)
+
     def test_full_sbs_qsv_uses_hardware_decode_vpp_and_hardware_encode(self):
         with patch("encoding_profiles._ffmpeg_supports_filter", return_value=True):
             plan = self.plan("full_sbs_to_half_sbs", "qsv")

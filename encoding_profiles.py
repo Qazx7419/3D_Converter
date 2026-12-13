@@ -420,12 +420,10 @@ def build_conversion_plan(settings: ConversionSettings, source: SourceInfo) -> C
     command += quality_args
     command += ["-profile:v", "high", "-aspect", "16:9",
                 "-metadata:s:v:0", "stereo_mode=left_right"]
-    if settings.encoder == "nvenc":
-        # Keep the NVIDIA reference BAT's explicit H.264 level.
-        command += ["-level", "4.1"]
-    # QSV selects a compatible H.264 level automatically. The verified
-    # 1920x1080@60 test negotiated Level 4.2; a forced Level 4.1 can be too
-    # restrictive for that frame rate.
+    # Do not force H.264 Level 4.1 for NVENC. It can constrain higher-frame-rate
+    # 1080p sources (for example 50/60 fps). FFmpeg/NVENC defaults to automatic
+    # level selection, based on the actual output dimensions and frame rate.
+    # QSV also selects a compatible H.264 level automatically.
 
     if settings.audio_mode == "ac3":
         command += ["-c:a", "ac3", "-b:a", "448k"]
