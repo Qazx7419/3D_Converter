@@ -9,13 +9,14 @@ The Full SBS -> Half SBS QSV profile uses a fully hardware-resident Intel path:
 HEVC QSV decode -> vpp_qsv scaling -> H.264 QSV encode. This path was verified
 with the user's Intel Iris Xe / oneVPL setup using a 10-bit HEVC source.
 
-The Full SBS and Half TAB -> Half SBS NVENC profiles can use CUDA-resident
-NVIDIA processing. The TAB path crops the two views as hardware-frame metadata,
-scales both views with scale_cuda, and joins them with overlay_cuda.
+The Full SBS -> Half SBS and Half SBS -> Full SBS profiles support NVIDIA CUDA
+and Intel QSV VPP scaling. Half SBS -> Full SBS crops the left and right eyes
+independently before upscaling, preventing interpolation across the stereo seam.
 
-The Half TAB -> Half SBS QSV profile can use Intel VPP to crop/scale both views
-and hstack_qsv to join them, keeping frames in QSV surfaces. If a required filter
-is absent, the command builder keeps the previously tested software geometry
+The Half TAB -> Half SBS NVENC profile crops the two views as hardware-frame
+metadata, scales both views with scale_cuda, and joins them with overlay_cuda.
+The QSV profile uses Intel VPP and hstack_qsv to join QSV surfaces. If required
+filters are absent, the command builder keeps a compatible software geometry
 fallback for that encoder.
 """
 from __future__ import annotations
@@ -34,6 +35,7 @@ Operation = Literal[
     "remux_2d_to_ts",
     "full_sbs_to_half_sbs",
     "half_tab_to_half_sbs",
+    "half_sbs_to_full_sbs",
 ]
 QualityMode = Literal["auto", "vbr_mbps", "vbr_mbytes", "target_size", "quality", "cbr_mbps"]
 ScalingMode = Literal["auto", "gpu", "cpu"]
@@ -44,6 +46,7 @@ class SourceInfo:
     height: int
     bitrate_bps: int
     duration_seconds: float
+    width: int = 0
 
 
 @dataclass(frozen=True)
@@ -115,6 +118,7 @@ OPERATION_LABELS = {
     "remux_2d_to_ts": "2D → TS (перепаковка без перекодирования)",
     "full_sbs_to_half_sbs": "Full SBS → Half SBS",
     "half_tab_to_half_sbs": "Half TAB → Half SBS",
+    "half_sbs_to_full_sbs": "Half SBS → Full SBS",
 }
 
 
@@ -213,17 +217,25 @@ def _filter_for(
     *,
     use_cuda_scale: bool = False,
     use_qsv_scale: bool = False,
+    source_width: int = 0,
+    source_height: int = 0,
 ) -> str:
     if operation == "full_sbs_to_half_sbs":
+        # Full SBS -> Half SBS downsizes the packed frame horizontally.
+        input_width = int(source_width or 3840)
+        input_height = int(source_height or 1080)
+        output_width = max(2, input_width // 2)
+        output_height = max(2, input_height)
+
         if encoder == "qsv":
             if use_qsv_scale:
                 # Intel VPP keeps decoded frames on QSV surfaces.
-                return "vpp_qsv=w=1920:h=1080:format=nv12"
-            return "scale=1920:1080:flags=lanczos,format=nv12"
+                return f"vpp_qsv=w={output_width}:h={output_height}:format=nv12"
+            return f"scale={output_width}:{output_height}:flags=lanczos,format=nv12"
         if use_cuda_scale:
             # NVIDIA CUDA path: CUDA decode -> scale_cuda -> NVENC.
-            return "scale_cuda=1920:1080:interp_algo=lanczos:format=nv12"
-        return "scale=1920:1080:flags=lanczos,format=yuv420p"
+            return f"scale_cuda={output_width}:{output_height}:interp_algo=lanczos:format=nv12"
+        return f"scale={output_width}:{output_height}:flags=lanczos,format=yuv420p"
 
     if operation == "half_tab_to_half_sbs":
         pixel_format = "yuv420p" if encoder == "nvenc" else "nv12"
@@ -263,11 +275,59 @@ def _qsv_half_tab_filter_graph() -> str:
     )
 
 
+def _cuda_half_sbs_to_full_filter_graph(source_width: int, source_height: int) -> str:
+    """Upscale each SBS eye independently and join CUDA surfaces without eye bleed."""
+    eye_width = max(2, int(source_width))
+    eye_height = max(2, int(source_height))
+    output_width = eye_width * 2
+    return (
+        "[0:v]split=3[base_src][left_src][right_src];"
+        f"[base_src]scale_cuda={output_width}:{eye_height}:format=nv12[canvas];"
+        "[left_src]crop=iw/2:ih:0:0,"
+        f"scale_cuda={eye_width}:{eye_height}:interp_algo=lanczos:format=nv12[left_eye];"
+        "[right_src]crop=iw/2:ih:iw/2:0,"
+        f"scale_cuda={eye_width}:{eye_height}:interp_algo=lanczos:format=nv12[right_eye];"
+        "[canvas][left_eye]overlay_cuda=x=0:y=0[tmp];"
+        f"[tmp][right_eye]overlay_cuda=x={eye_width}:y=0[vout]"
+    )
+
+
+def _qsv_half_sbs_to_full_filter_graph(source_width: int, source_height: int) -> str:
+    """Crop and upscale both SBS eyes with Intel VPP, then join QSV surfaces."""
+    eye_width = max(2, int(source_width))
+    eye_height = max(2, int(source_height))
+    return (
+        "[0:v]split=2[left_src][right_src];"
+        "[left_src]vpp_qsv=cw=iw/2:ch=ih:cx=0:cy=0:"
+        f"w={eye_width}:h={eye_height}:format=nv12[left_eye];"
+        "[right_src]vpp_qsv=cw=iw/2:ch=ih:cx=iw/2:cy=0:"
+        f"w={eye_width}:h={eye_height}:format=nv12[right_eye];"
+        f"[left_eye][right_eye]hstack_qsv=inputs=2:height={eye_height}[vout]"
+    )
+
+
+def _cpu_half_sbs_to_full_filter_graph(
+    source_width: int, source_height: int, pixel_format: str
+) -> str:
+    """Upscale left and right eyes separately to prevent Lanczos bleed across the seam."""
+    eye_width = max(2, int(source_width))
+    eye_height = max(2, int(source_height))
+    return (
+        "[0:v]split=2[left_src][right_src];"
+        "[left_src]crop=iw/2:ih:0:0,"
+        f"scale={eye_width}:{eye_height}:flags=lanczos[left_eye];"
+        "[right_src]crop=iw/2:ih:iw/2:0,"
+        f"scale={eye_width}:{eye_height}:flags=lanczos[right_eye];"
+        f"[left_eye][right_eye]hstack=inputs=2,setsar=1:1,format={pixel_format}[vout]"
+    )
+
+
 def _output_stem_for_sbs(source: Path) -> str:
     """Remove a trailing source-layout marker before adding the target layout.
 
     Examples:
       video_Full_SBS.mkv -> video_Half_SBS.ts
+      movie_Half_SBS.mkv -> movie_Full_SBS.ts
       movie-HalfTAB.mkv  -> movie_Half_SBS.ts
 
     Descriptive names where the layout marker is not a trailing token are kept
@@ -292,6 +352,10 @@ def _default_output_path(settings: ConversionSettings) -> str:
         # encoder choice (NVENC/QSV) must not alter the filename.
         output_stem = _output_stem_for_sbs(source)
         return str(source.with_name(f"{output_stem}_Half_SBS.{ext}"))
+
+    if settings.operation == "half_sbs_to_full_sbs":
+        output_stem = _output_stem_for_sbs(source)
+        return str(source.with_name(f"{output_stem}_Full_SBS.{ext}"))
 
     raise ProfileError(f"Неизвестная операция для формирования имени файла: {settings.operation}")
 
@@ -323,7 +387,9 @@ def build_conversion_plan(settings: ConversionSettings, source: SourceInfo) -> C
         command += ["-progress", "pipe:1", "-nostats", "-y", output]
         return ConversionPlan(command, output, settings.operation, "copy", "Video/audio copy; MPEG-TS remux")
 
-    if settings.operation not in ("full_sbs_to_half_sbs", "half_tab_to_half_sbs"):
+    if settings.operation not in (
+        "full_sbs_to_half_sbs", "half_tab_to_half_sbs", "half_sbs_to_full_sbs"
+    ):
         raise ProfileError(f"Неизвестная операция: {settings.operation}")
     if settings.encoder not in ("nvenc", "qsv"):
         raise ProfileError("Для этих профилей выберите проверенный NVIDIA NVENC или Intel QSV.")
@@ -340,6 +406,7 @@ def build_conversion_plan(settings: ConversionSettings, source: SourceInfo) -> C
     command = [ffmpeg, "-hide_banner", "-loglevel", "error"]
     is_full_sbs = settings.operation == "full_sbs_to_half_sbs"
     is_half_tab = settings.operation == "half_tab_to_half_sbs"
+    is_half_sbs = settings.operation == "half_sbs_to_full_sbs"
 
     scaling_mode = str(settings.scaling_mode or "auto").strip().lower()
     if scaling_mode not in {"auto", "gpu", "cpu"}:
@@ -364,26 +431,39 @@ def build_conversion_plan(settings: ConversionSettings, source: SourceInfo) -> C
         and _ffmpeg_supports_filter(ffmpeg, "vpp_qsv")
         and _ffmpeg_supports_filter(ffmpeg, "hstack_qsv")
     )
-    hardware_scaling_available = any((use_cuda_scale, use_cuda_tab, use_qsv_scale, use_qsv_tab))
+    use_cuda_upscale = (
+        wants_gpu_scaling and settings.encoder == "nvenc" and is_half_sbs
+        and _ffmpeg_supports_filter(ffmpeg, "scale_cuda")
+        and _ffmpeg_supports_filter(ffmpeg, "overlay_cuda")
+    )
+    use_qsv_upscale = (
+        wants_gpu_scaling and settings.encoder == "qsv" and is_half_sbs
+        and _ffmpeg_supports_filter(ffmpeg, "vpp_qsv")
+        and _ffmpeg_supports_filter(ffmpeg, "hstack_qsv")
+    )
+    hardware_scaling_available = any((
+        use_cuda_scale, use_cuda_tab, use_qsv_scale, use_qsv_tab,
+        use_cuda_upscale, use_qsv_upscale,
+    ))
 
     if scaling_mode == "gpu" and not hardware_scaling_available:
         if settings.encoder == "nvenc":
-            required_filters = "scale_cuda" if is_full_sbs else "scale_cuda и overlay_cuda"
+            required_filters = "scale_cuda и overlay_cuda" if (is_half_tab or is_half_sbs) else "scale_cuda"
         else:
-            required_filters = "vpp_qsv" if is_full_sbs else "vpp_qsv и hstack_qsv"
+            required_filters = "vpp_qsv и hstack_qsv" if (is_half_tab or is_half_sbs) else "vpp_qsv"
         raise ProfileError(
             "Принудительное GPU-масштабирование недоступно для выбранной операции. "
             f"В установленной сборке FFmpeg необходимы фильтры: {required_filters}. "
             "Выберите «Авто (GPU)» для автоматического перехода на CPU или «CPU» вручную."
         )
 
-    if use_cuda_scale or use_cuda_tab:
+    if use_cuda_scale or use_cuda_tab or use_cuda_upscale:
         # Keep NVDEC output in CUDA memory through scaling and composition.
         command += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
     elif settings.encoder == "nvenc":
         # NVDEC may still decode in hardware; only scaling is forced to CPU.
         command += ["-hwaccel", "nvdec"]
-    elif use_qsv_scale or use_qsv_tab:
+    elif use_qsv_scale or use_qsv_tab or use_qsv_upscale:
         # QSV decode -> Intel VPP -> QSV encode; keep frames on QSV surfaces.
         command += ["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"]
     # CPU mode (or Auto fallback) keeps frames in system memory for Lanczos.
@@ -404,12 +484,29 @@ def build_conversion_plan(settings: ConversionSettings, source: SourceInfo) -> C
             "-filter_complex", _qsv_half_tab_filter_graph(),
             "-map", "[vout]", "-map", "0:a?", "-map", "0:s?",
         ]
+    elif is_half_sbs:
+        source_width = int(source.width or 1920)
+        source_height = int(source.height or 1080)
+        if use_cuda_upscale:
+            video_graph = _cuda_half_sbs_to_full_filter_graph(source_width, source_height)
+        elif use_qsv_upscale:
+            video_graph = _qsv_half_sbs_to_full_filter_graph(source_width, source_height)
+        else:
+            pixel_format = "yuv420p" if settings.encoder == "nvenc" else "nv12"
+            video_graph = _cpu_half_sbs_to_full_filter_graph(
+                source_width, source_height, pixel_format
+            )
+        command += [
+            "-filter_complex", video_graph,
+            "-map", "[vout]", "-map", "0:a?", "-map", "0:s?",
+        ]
     else:
         command += [
             "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?",
             "-vf", _filter_for(
                 settings.operation, settings.encoder,
-                use_cuda_scale=use_cuda_scale, use_qsv_scale=use_qsv_scale
+                use_cuda_scale=use_cuda_scale, use_qsv_scale=use_qsv_scale,
+                source_width=source.width, source_height=source.height,
             ),
         ]
 
@@ -418,7 +515,8 @@ def build_conversion_plan(settings: ConversionSettings, source: SourceInfo) -> C
     else:
         command += ["-c:v", "h264_qsv", "-preset", preset]
     command += quality_args
-    command += ["-profile:v", "high", "-aspect", "16:9",
+    output_aspect = "32:9" if is_half_sbs else "16:9"
+    command += ["-profile:v", "high", "-aspect", output_aspect,
                 "-metadata:s:v:0", "stereo_mode=left_right"]
     # Do not force H.264 Level 4.1 for NVENC. It can constrain higher-frame-rate
     # 1080p sources (for example 50/60 fps). FFmpeg/NVENC defaults to automatic
@@ -442,7 +540,11 @@ def build_conversion_plan(settings: ConversionSettings, source: SourceInfo) -> C
 
     command += ["-progress", "pipe:1", "-nostats", "-y", output]
     encoder_name = "NVIDIA NVENC" if settings.encoder == "nvenc" else "Intel Quick Sync Video (QSV)"
-    if use_cuda_scale:
+    if use_cuda_upscale:
+        processing_path = "NVIDIA CUDA per-eye upscale + overlay_cuda"
+    elif use_qsv_upscale:
+        processing_path = "Intel VPP per-eye upscale + hstack_qsv"
+    elif use_cuda_scale:
         processing_path = "NVIDIA CUDA hardware scaling"
     elif use_cuda_tab:
         processing_path = "NVIDIA CUDA crop + scaling + composition"

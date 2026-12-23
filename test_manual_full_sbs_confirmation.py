@@ -59,6 +59,24 @@ class ResolveOperationTests(unittest.TestCase):
         app = self.make_app_stub("Half TAB → Half SBS", "Half TAB")
         self.assertEqual(main.App._resolve_operation(app), "half_tab_to_half_sbs")
 
+
+    def test_half_sbs_to_full_sbs_is_available_for_confirmed_half_sbs(self):
+        app = self.make_app_stub("Half SBS → Full SBS", "Half SBS", width=1920, height=1080)
+        self.assertEqual(main.App._resolve_operation(app), "half_sbs_to_full_sbs")
+
+    def test_auto_format_selects_half_sbs_to_full_sbs(self):
+        app = self.make_app_stub("Авто по формату", "Half SBS", width=1920, height=1080)
+        self.assertEqual(main.App._resolve_operation(app), "half_sbs_to_full_sbs")
+
+    def test_half_sbs_to_full_sbs_rejects_unconfirmed_source(self):
+        app = self.make_app_stub(
+            "Half SBS → Full SBS",
+            "Не определено: возможно 2D или Half SBS",
+            width=1920, height=1080,
+        )
+        with self.assertRaises(main.ProfileError):
+            main.App._resolve_operation(app)
+
     def test_manual_2d_remux_remains_available_for_ambiguous_source(self):
         app = self.make_app_stub(
             "2D → TS",

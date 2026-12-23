@@ -326,7 +326,10 @@ class App(ctk.CTk):
 
         self.operation_frame, self.operation_menu = self._make_option(
             self.fields_frame, "Операция", self.operation_var,
-            ["Авто по формату", "2D → TS", "Full SBS → Half SBS", "Half TAB → Half SBS"]
+            [
+                "Авто по формату", "2D → TS", "Full SBS → Half SBS",
+                "Half TAB → Half SBS", "Half SBS → Full SBS"
+            ]
         )
         self.operation_menu.configure(command=self._on_operation_changed)
 
@@ -1624,6 +1627,8 @@ class App(ctk.CTk):
                 return "half_tab_to_half_sbs"
             if detected_type == "Full SBS":
                 return "full_sbs_to_half_sbs"
+            if detected_type == "Half SBS":
+                return "half_sbs_to_full_sbs"
             if detected_type.startswith("Обычное 2D"):
                 return "remux_2d_to_ts"
             raise ProfileError(
@@ -1635,6 +1640,7 @@ class App(ctk.CTk):
             "2D → TS": "remux_2d_to_ts",
             "Full SBS → Half SBS": "full_sbs_to_half_sbs",
             "Half TAB → Half SBS": "half_tab_to_half_sbs",
+            "Half SBS → Full SBS": "half_sbs_to_full_sbs",
         }
         operation = selected_map.get(selected)
         if not operation:
@@ -1654,6 +1660,11 @@ class App(ctk.CTk):
                 return operation
 
         if operation == "half_tab_to_half_sbs" and detected_type == "Half TAB":
+            return operation
+
+        if operation == "half_sbs_to_full_sbs" and (
+            detected_type == "Half SBS" or detected_type.startswith("Half SBS (")
+        ):
             return operation
 
         raise ProfileError(
@@ -1844,6 +1855,7 @@ class App(ctk.CTk):
                 height=int(self.video_info.get("height", 0)),
                 bitrate_bps=int(self.video_info.get("bitrate_bps", 0)),
                 duration_seconds=float(self.video_info.get("duration", 0)),
+                width=int(self.video_info.get("width", 0)),
             )
             plan = build_conversion_plan(settings, source)
             if os.path.exists(plan.output_path):
@@ -2500,8 +2512,8 @@ class App(ctk.CTk):
             recommendations.append("• Конвертировать Full SBS → Half SBS (если нужна уменьшенная ширина) ")
             recommendations.append("• Либо перепаковать без перекодирования, если менять формат не требуется")
         elif vtype == "Half SBS":
-            recommendations.append("• Видео уже в Half SBS — можно перепаковать в .ts / .mp4 без перекодирования")
-            recommendations.append("• Либо перекодировать с нужным битрейтом/качеством")
+            recommendations.append("• Конвертировать Half SBS → Full SBS (увеличение ширины каждого глаза в 2 раза)")
+            recommendations.append("• Если увеличение не требуется, выберите «2D → TS» для перепаковки без перекодирования")
         elif vtype == "Half TAB":
             recommendations.append("• Подтверждён Half TAB (Half Over-Under)")
             recommendations.append("• Для преобразования в SBS: Half TAB → Half SBS")
