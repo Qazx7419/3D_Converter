@@ -40,6 +40,18 @@ class EncodingProfileTests(unittest.TestCase):
         self.assertEqual(Path(plan.output_path).suffix, ".ts")
         self.assertNotIn("h264_qsv", plan.command)
 
+    def test_2d_to_ts_can_convert_audio_to_ac3(self):
+        plan = self.plan("remux_2d_to_ts", audio_mode="ac3")
+        self.assertIn("copy", plan.command)
+        self.assertIn("ac3", plan.command)
+        self.assertIn("448k", plan.command)
+        self.assertEqual(plan.command[plan.command.index("-c:a") + 1], "ac3")
+
+    def test_2d_to_ts_can_copy_original_audio(self):
+        plan = self.plan("remux_2d_to_ts", audio_mode="copy")
+        self.assertEqual(plan.command[plan.command.index("-c:a") + 1], "copy")
+        self.assertNotIn("ac3", plan.command)
+
     def test_2d_to_ts_test_fragment_honors_duration(self):
         plan = self.plan("remux_2d_to_ts", test_duration_seconds=120)
         self.assertIn("-t", plan.command)
@@ -52,6 +64,31 @@ class EncodingProfileTests(unittest.TestCase):
         self.assertLess(plan.command.index("-ss"), plan.command.index("-i"))
         self.assertEqual(plan.command[plan.command.index("-ss") + 1], "600")
         self.assertEqual(plan.command[plan.command.index("-t") + 1], "6900")
+
+    def test_video_conversion_operations_honor_audio_ac3_selection(self):
+        for operation, encoder in (
+            ("full_sbs_to_half_sbs", "nvenc"),
+            ("half_tab_to_half_sbs", "qsv"),
+            ("half_sbs_to_full_sbs", "nvenc"),
+        ):
+            with self.subTest(operation=operation), patch(
+                "encoding_profiles._ffmpeg_supports_filter", return_value=False
+            ):
+                plan = self.plan(operation, encoder, audio_mode="ac3")
+            self.assertEqual(plan.command[plan.command.index("-c:a") + 1], "ac3")
+            self.assertEqual(plan.command[plan.command.index("-b:a") + 1], "448k")
+
+    def test_video_conversion_operations_honor_original_audio_copy(self):
+        for operation, encoder in (
+            ("full_sbs_to_half_sbs", "qsv"),
+            ("half_tab_to_half_sbs", "nvenc"),
+            ("half_sbs_to_full_sbs", "qsv"),
+        ):
+            with self.subTest(operation=operation), patch(
+                "encoding_profiles._ffmpeg_supports_filter", return_value=False
+            ):
+                plan = self.plan(operation, encoder, audio_mode="copy")
+            self.assertEqual(plan.command[plan.command.index("-c:a") + 1], "copy")
 
     def test_full_sbs_nvenc_uses_cuda_decode_scaling_and_auto_quality(self):
         with patch("encoding_profiles._ffmpeg_supports_filter", return_value=True):

@@ -47,13 +47,23 @@ class ResolveOperationTests(unittest.TestCase):
         self.assertEqual(result, "full_sbs_to_half_sbs")
         ask.assert_not_called()
 
-    def test_ambiguous_format_is_still_rejected_for_geometry_conversion(self):
+    def test_ambiguous_format_allows_manual_override_after_confirmation(self):
         app = self.make_app_stub(
             "Full SBS → Half SBS",
             "Не определено: возможно 2D, Half SBS или Half TAB",
         )
-        with self.assertRaises(main.ProfileError):
-            main.App._resolve_operation(app)
+        with patch.object(main.messagebox, "askyesno", return_value=True) as ask:
+            result = main.App._resolve_operation(app)
+        self.assertEqual(result, "full_sbs_to_half_sbs")
+        ask.assert_called_once()
+
+    def test_ambiguous_format_can_be_cancelled(self):
+        app = self.make_app_stub(
+            "Full SBS → Half SBS",
+            "Не определено: возможно 2D, Half SBS или Half TAB",
+        )
+        with patch.object(main.messagebox, "askyesno", return_value=False):
+            self.assertIsNone(main.App._resolve_operation(app))
 
     def test_half_tab_confirmed_path_is_unchanged(self):
         app = self.make_app_stub("Half TAB → Half SBS", "Half TAB")
@@ -68,14 +78,16 @@ class ResolveOperationTests(unittest.TestCase):
         app = self.make_app_stub("Авто по формату", "Half SBS", width=1920, height=1080)
         self.assertEqual(main.App._resolve_operation(app), "half_sbs_to_full_sbs")
 
-    def test_half_sbs_to_full_sbs_rejects_unconfirmed_source(self):
+    def test_half_sbs_to_full_sbs_allows_manual_override(self):
         app = self.make_app_stub(
             "Half SBS → Full SBS",
             "Не определено: возможно 2D или Half SBS",
             width=1920, height=1080,
         )
-        with self.assertRaises(main.ProfileError):
-            main.App._resolve_operation(app)
+        with patch.object(main.messagebox, "askyesno", return_value=True):
+            self.assertEqual(
+                main.App._resolve_operation(app), "half_sbs_to_full_sbs"
+            )
 
     def test_manual_2d_remux_remains_available_for_ambiguous_source(self):
         app = self.make_app_stub(

@@ -1,8 +1,9 @@
 import customtkinter as ctk
 import tkinter as tk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, simpledialog
 import subprocess
 import os
+import pathlib
 import json
 import shutil
 import re
@@ -35,8 +36,9 @@ from encoding_profiles import (
 )
 from output_path_utils import ensure_required_extension, next_available_variant
 from preset_options import preset_options_for_encoder, recommended_preset
-from quality_value_help import build_quality_field_help, apply_quality_field_state
+from quality_value_help import QualityFieldHelp, build_quality_field_help, apply_quality_field_state
 from test_interval import parse_test_interval
+from audio_extraction import audio_extension_for, build_audio_extraction_command
 from video_metadata import get_video_frame_rate, format_frame_rate
 
 
@@ -316,7 +318,7 @@ class App(ctk.CTk):
         self.operation_var = tk.StringVar(master=self, value="Авто по формату")
         self.encoder_var = tk.StringVar(master=self, value="Авто")
         self.container_var = tk.StringVar(master=self, value="MPEG-TS (.ts)")
-        self.audio_var = tk.StringVar(master=self, value="AC3 448 kbps")
+        self.audio_var = tk.StringVar(master=self, value="Копировать оригинал")
         self.quality_mode_var = tk.StringVar(master=self, value="Авто (Magic)")
         self._last_quality_mode_label = self.quality_mode_var.get()
         self.scaling_mode_var = tk.StringVar(master=self, value=self._saved_scaling_mode)
@@ -328,7 +330,7 @@ class App(ctk.CTk):
             self.fields_frame, "Операция", self.operation_var,
             [
                 "Авто по формату", "2D → TS", "Full SBS → Half SBS",
-                "Half TAB → Half SBS", "Half SBS → Full SBS"
+                "Half TAB → Half SBS", "Half SBS → Full SBS", "Извлечь аудиодорожки"
             ]
         )
         self.operation_menu.configure(command=self._on_operation_changed)
@@ -436,6 +438,27 @@ class App(ctk.CTk):
         )
         self.test_minutes_entry.pack(fill="x")
 
+        # При извлечении аудио вместо переключателя тестового фрагмента
+        # показывается отдельный интервал; пустое поле означает всю дорожку.
+        self.extract_interval_frame = ctk.CTkFrame(self.test_frame, fg_color="transparent")
+        self.extract_interval_label = ctk.CTkLabel(
+            self.extract_interval_frame,
+            text="Интервал извлечения  ⓘ",
+            anchor="w",
+            font=ctk.CTkFont(size=11),
+        )
+        self.extract_interval_label.pack(fill="x", pady=(0, 1))
+        self.extract_interval_label.bind("<Enter>", lambda _event: self._schedule_help_tooltip(
+            self.extract_interval_label, self._audio_extract_interval_help_text
+        ))
+        self.extract_interval_label.bind("<Leave>", self._hide_help_tooltip)
+        self.extract_interval_entry = ctk.CTkEntry(
+            self.extract_interval_frame,
+            placeholder_text="Пусто — вся дорожка | 10 | 10 - 125 | 00:01:30 - 00:02:45",
+            height=30,
+        )
+        self.extract_interval_entry.pack(fill="x")
+
         self._conversion_field_frames = [
             self.operation_frame, self.encoder_frame, self.container_frame, self.audio_frame,
             self.quality_frame, self.quality_value_frame, self.preset_frame, self.test_frame,
@@ -513,6 +536,17 @@ class App(ctk.CTk):
             "фильтры недоступны, программа покажет ошибку и не начнёт конвертацию.\n\n"
             "CPU — масштабировать программно фильтром Lanczos. Аппаратное кодирование "
             "NVENC/QSV при этом остаётся включённым."
+        )
+
+    @staticmethod
+    def _audio_extract_interval_help_text():
+        return (
+            "Пустое поле — извлечь аудиодорожку целиком.\n\n"
+            "Можно задать интервал тем же способом, что и для тестового фрагмента: "
+            "10 — первые 10 минут; 10 - 125 — от 10-й до 125-й минуты; "
+            "00:01:30 - 00:02:45 — диапазон по времени.\n\n"
+            "Для копирования исходного аудиопотока точность границ ограничена "
+            "размером аудиопакетов исходного кодека."
         )
 
     @staticmethod
@@ -614,26 +648,38 @@ class App(ctk.CTk):
         return frame, menu
 
     def _on_operation_changed(self, selected=None):
-        """Убирает настройки кодирования для операции простого remux в TS."""
+        """Обновляет доступность настроек в зависимости от выбранной операции."""
         selected = selected or self.operation_var.get()
         is_remux = selected == "2D → TS"
+        is_extract = selected == "Извлечь аудиодорожки"
 
         if is_remux:
-            # Исходный BAT для 2D -> TS копирует видео и звук без перекодирования.
-            # Поэтому параметры энкодера, контейнера и качества здесь не применяются.
+            # Remux всегда создаёт TS, но способ сохранения звука выбирается отдельно.
             self.container_var.set("MPEG-TS (.ts)")
-            self.audio_var.set("Копировать оригинал")
 
-        state = "disabled" if is_remux else "normal"
+        # Выбор копирования/AC3 общий для всех операций, создающих видео.
+        # Извлечение аудиодорожек использует собственный режим сохранения.
+        self.audio_menu.configure(state="disabled" if is_extract else "normal")
+
+        if is_extract:
+            self.test_top_frame.pack_forget()
+            self.test_minutes_entry.pack_forget()
+            self.extract_interval_frame.pack(fill="x")
+        else:
+            self.extract_interval_frame.pack_forget()
+            if not self.test_top_frame.winfo_manager():
+                self.test_top_frame.pack(fill="x", pady=(0, 1))
+            if not self.test_minutes_entry.winfo_manager():
+                self.test_minutes_entry.pack(fill="x")
+
+        video_state = "disabled" if (is_remux or is_extract) else "normal"
         for widget in (
-            self.encoder_menu,
-            self.container_menu,
-            self.audio_menu,
-            self.quality_menu,
-            self.preset_menu,
-            self.scaling_menu,
+            self.encoder_menu, self.container_menu, self.quality_menu,
+            self.preset_menu, self.scaling_menu,
         ):
-            widget.configure(state=state)
+            widget.configure(state=video_state)
+        if is_remux:
+            self.container_var.set("MPEG-TS (.ts)")
         self._refresh_quality_value_field()
 
     def _active_encoder_for_preset(self):
@@ -689,6 +735,16 @@ class App(ctk.CTk):
 
     def _current_quality_field_help(self):
         """Return the current help text for the selected encoder, device and mode."""
+        if self.operation_var.get() == "Извлечь аудиодорожки":
+            return QualityFieldHelp(
+                placeholder="Не используется при извлечении аудио",
+                enabled=False,
+                tooltip=(
+                    "При извлечении аудиодорожек параметры видеокодировщика, "
+                    "качества и масштабирования не применяются. Формат аудио "
+                    "выбирается в отдельном диалоге извлечения."
+                ),
+            )
         encoder = self._active_encoder_for_preset()
         names = self.hw_info.get("names", {})
         if encoder:
@@ -1641,6 +1697,7 @@ class App(ctk.CTk):
             "Full SBS → Half SBS": "full_sbs_to_half_sbs",
             "Half TAB → Half SBS": "half_tab_to_half_sbs",
             "Half SBS → Full SBS": "half_sbs_to_full_sbs",
+            "Извлечь аудиодорожки": "extract_audio_tracks",
         }
         operation = selected_map.get(selected)
         if not operation:
@@ -1648,7 +1705,7 @@ class App(ctk.CTk):
 
         # Remux не меняет геометрию, поэтому ручной выбор 2D -> TS безопасен
         # даже тогда, когда анализатор не смог определить исходный стереоформат.
-        if operation == "remux_2d_to_ts":
+        if operation in ("remux_2d_to_ts", "extract_audio_tracks"):
             return operation
 
         if operation == "full_sbs_to_half_sbs":
@@ -1667,10 +1724,19 @@ class App(ctk.CTk):
         ):
             return operation
 
-        raise ProfileError(
-            f"Выбрана операция «{selected}», но анализатор определил «{detected_type}». "
-            "Проверьте исходный формат и выберите соответствующую операцию."
-        )
+        # Ручной выбор алгоритма имеет приоритет над автоанализом.
+        # Анализатор может ошибиться; предупреждаем, но оставляем решение пользователю.
+        if messagebox.askyesno(
+            "Несовпадение формата",
+            f"Выбрана операция «{selected}», но анализатор определил "
+            f"«{detected_type}».\\n\\n"
+            "Продолжить обработку по выбранному алгоритму?\\n\\n"
+            "Внимание: если исходная геометрия действительно другая, "
+            "результат может быть искажён.",
+            parent=self,
+        ):
+            return operation
+        return None
 
     def _resolve_encoder(self):
         selected = self.encoder_var.get()
@@ -1822,15 +1888,18 @@ class App(ctk.CTk):
             return
         try:
             operation = self._resolve_operation()
-            # Пользователь мог отказаться от подтверждения предположительного Full SBS.
+            # Пользователь мог отказаться от подтверждения несовпадения формата.
             if operation is None:
+                return
+            if operation == "extract_audio_tracks":
+                self._start_audio_extraction()
                 return
             encoder = None if operation == "remux_2d_to_ts" else self._resolve_encoder()
             container = "ts" if operation == "remux_2d_to_ts" else (
                 "mp4" if self.container_var.get().startswith("MP4") else "ts"
             )
             is_remux = operation == "remux_2d_to_ts"
-            audio_mode = "copy" if is_remux or self.audio_var.get() == "Копировать оригинал" else "ac3"
+            audio_mode = "copy" if self.audio_var.get() == "Копировать оригинал" else "ac3"
             test_start = None
             test_duration = None
             if self.test_var.get():
@@ -1889,6 +1958,177 @@ class App(ctk.CTk):
             target=self._conversion_worker, args=(plan,), daemon=True
         )
         self._conversion_thread.start()
+
+    def _start_audio_extraction(self):
+        """Извлекает выбранные аудиопотоки в отдельные файлы."""
+        interval_text = self.extract_interval_entry.get().strip()
+        start_seconds = duration_seconds = None
+        if interval_text:
+            try:
+                start_seconds, duration_seconds = parse_test_interval(
+                    interval_text,
+                    default_duration_seconds=120,
+                    media_duration_seconds=float(self.video_info.get("duration", 0) or 0),
+                )
+            except ValueError as error:
+                messagebox.showerror(
+                    "Неверный интервал извлечения", str(error), parent=self
+                )
+                return
+
+        try:
+            probe = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "a",
+                 "-show_streams", "-of", "json", self.video_path],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if probe.returncode != 0:
+                raise RuntimeError("FFprobe не смог прочитать аудиодорожки.")
+            tracks = json.loads(probe.stdout).get("streams", [])
+        except Exception as error:
+            messagebox.showerror("Извлечение аудио", str(error), parent=self)
+            return
+
+        if not tracks:
+            messagebox.showinfo("Извлечение аудио", "В выбранном видео аудиодорожки не найдены.", parent=self)
+            return
+
+        details = []
+        for number, track in enumerate(tracks, 1):
+            tags = track.get("tags", {})
+            details.append(
+                f"{number}. Поток #{track.get('index')} | "
+                f"{str(track.get('codec_name', 'unknown')).upper()} | "
+                f"{track.get('channels', '?')} ch | "
+                f"{tags.get('language', 'язык не указан')} | {tags.get('title', '')}"
+            )
+        selection_text = "\n".join(details)
+        selection = simpledialog.askstring(
+            "Извлечение аудиодорожек",
+            "Найдены дорожки:\n\n" + selection_text +
+            f"\n\nКакие извлекать? Например: 3 или 3-6 или 1,3,5-6\n"
+            f"Допустимый диапазон: 1-{len(tracks)}",
+            initialvalue=f"1-{len(tracks)}", parent=self,
+        )
+        if selection is None:
+            return
+
+        selected_numbers = []
+        try:
+            for part in re.split(r"[,; ]+", selection.strip()):
+                if not part:
+                    continue
+                match = re.fullmatch(r"(\d+)-(\d+)", part)
+                if match:
+                    first, last = map(int, match.groups())
+                    if first < 1 or last < first or last > len(tracks):
+                        raise ValueError
+                    selected_numbers.extend(range(first, last + 1))
+                elif part.isdigit() and 1 <= int(part) <= len(tracks):
+                    selected_numbers.append(int(part))
+                else:
+                    raise ValueError
+            selected_numbers = sorted(set(selected_numbers))
+            if not selected_numbers:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror(
+                "Неверный выбор", f"Укажите дорожки в диапазоне 1-{len(tracks)}.", parent=self
+            )
+            return
+
+        mode = simpledialog.askstring(
+            "Формат сохранения",
+            "Выберите режим:\n"
+            "1 — исходный формат (без перекодирования)\n"
+            "2 — AC3 448 кбит/с\n"
+            "3 — WAV PCM 16-bit",
+            initialvalue="1", parent=self,
+        )
+        if mode is None:
+            return
+        mode = mode.strip() or "1"
+        if mode not in ("1", "2", "3"):
+            messagebox.showerror("Неверный режим", "Допустимые варианты: 1, 2 или 3.", parent=self)
+            return
+
+        self._conversion_state = "starting"
+        self.convert_button.configure(state="disabled", text="Извлечение аудио...")
+        self.select_btn.configure(state="disabled")
+        self.progress_bar.set(0)
+        self.conversion_status.configure(text="Подготовка дорожек...")
+        interval_label = (
+            "Вся длительность" if duration_seconds is None
+            else f"Интервал: {start_seconds}s + {duration_seconds}s"
+        )
+        self.conversion_timer.configure(
+            text=f"Дорожек: {len(selected_numbers)}\n{interval_label}"
+        )
+        threading.Thread(
+            target=self._audio_extraction_worker,
+            args=(tracks, selected_numbers, mode, start_seconds, duration_seconds),
+            daemon=True,
+        ).start()
+
+    def _audio_extraction_worker(
+        self, tracks, selected_numbers, mode, start_seconds=None, duration_seconds=None
+    ):
+        source = pathlib.Path(self.video_path)
+        success_paths, errors = [], []
+        for position, number in enumerate(selected_numbers, 1):
+            track = tracks[number - 1]
+            stream_index = int(track.get("index", number - 1))
+            codec = str(track.get("codec_name", "")).lower()
+            extension = audio_extension_for(codec, mode)
+            output = source.with_name(f"{source.stem}_AudioTrack_{number:02d}{extension}")
+            suffix = 1
+            while output.exists():
+                output = source.with_name(
+                    f"{source.stem}_AudioTrack_{number:02d}_{suffix}{extension}"
+                )
+                suffix += 1
+            command = build_audio_extraction_command(
+                "ffmpeg", str(source), str(output), stream_index, mode,
+                start_seconds=start_seconds, duration_seconds=duration_seconds,
+            )
+            self.after(0, self.conversion_status.configure,
+                       {"text": f"Извлечение {position}/{len(selected_numbers)}..."})
+            try:
+                result = subprocess.run(
+                    command, capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if result.returncode == 0:
+                    success_paths.append(str(output))
+                else:
+                    errors.append(f"Дорожка {number}: {result.stderr[-1200:]}")
+            except Exception as error:
+                errors.append(f"Дорожка {number}: {error}")
+            self.after(0, self.progress_bar.set, position / len(selected_numbers))
+
+        self.after(0, self._audio_extraction_finished, success_paths, errors)
+
+    def _audio_extraction_finished(self, success_paths, errors):
+        self._conversion_state = "idle"
+        self.convert_button.configure(
+            state="normal", text="Начать конвертацию", command=self.start_conversion
+        )
+        self.select_btn.configure(state="normal")
+        self.conversion_status.configure(text="Извлечение завершено")
+        self.conversion_timer.configure(text=f"Сохранено: {len(success_paths)}")
+        if errors:
+            message = "Извлечено дорожек: " + str(len(success_paths))
+            message += "\n\nОшибки:\n" + "\n\n".join(errors)
+            messagebox.showwarning("Извлечение аудио завершено с ошибками", message, parent=self)
+        elif success_paths:
+            messagebox.showinfo(
+                "Извлечение аудио завершено",
+                "Сохранено дорожек: " + str(len(success_paths)) +
+                "\n\n" + "\n".join(success_paths), parent=self,
+            )
+        else:
+            messagebox.showerror("Извлечение аудио", "Не удалось сохранить аудиодорожки.", parent=self)
 
     def _conversion_worker(self, plan):
         # Измеряем реальное активное время работы, исключая периоды паузы.

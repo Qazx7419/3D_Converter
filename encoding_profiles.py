@@ -379,7 +379,13 @@ def build_conversion_plan(settings: ConversionSettings, source: SourceInfo) -> C
                 raise ProfileError("Время начала тестового фрагмента не может быть отрицательным.")
             if settings.test_start_seconds:
                 command += ["-ss", str(int(settings.test_start_seconds))]
-        command += ["-i", input_path, "-c:v", "copy", "-c:a", "copy"]
+        command += ["-i", input_path, "-c:v", "copy"]
+        if settings.audio_mode == "ac3":
+            command += ["-c:a", "ac3", "-b:a", "448k"]
+        elif settings.audio_mode == "copy":
+            command += ["-c:a", "copy"]
+        else:
+            raise ProfileError("Неизвестный режим аудио. Используйте AC3 448k или Copy.")
         if settings.test_duration_seconds is not None:
             if settings.test_duration_seconds <= 0:
                 raise ProfileError("Длительность тестового фрагмента должна быть больше нуля.")
