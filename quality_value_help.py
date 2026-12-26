@@ -35,10 +35,10 @@ def build_quality_field_help(
     """Build a mode-specific description matching the command builder semantics."""
     if remux:
         return QualityFieldHelp(
-            placeholder="Не используется для 2D → TS",
+            placeholder="Не используется при copy (Авто Magic)",
             enabled=False,
             tooltip=(
-                "Операция 2D → TS выполняет перепаковку без перекодирования видео. "
+                "В режиме 2D → TS/MP4 при «Авто (Magic)» выполняется перепаковка без перекодирования видео (stream copy). Выберите VBR/CQ/CBR, чтобы включить аппаратное перекодирование. "
                 "Параметр качества и видеокодировщик не используются; потоки копируются как есть."
             ),
         )

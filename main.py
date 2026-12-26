@@ -322,6 +322,7 @@ class App(ctk.CTk):
         self.quality_mode_var = tk.StringVar(master=self, value="Авто (Magic)")
         self._last_quality_mode_label = self.quality_mode_var.get()
         self.scaling_mode_var = tk.StringVar(master=self, value=self._saved_scaling_mode)
+        self.fps_var = tk.StringVar(master=self, value="Как в источнике")
 
         self.fields_frame = ctk.CTkFrame(self.conversion_frame, fg_color="transparent")
         self.fields_frame.grid(row=1, column=0, sticky="ew", padx=7, pady=(0, 2))
@@ -329,7 +330,7 @@ class App(ctk.CTk):
         self.operation_frame, self.operation_menu = self._make_option(
             self.fields_frame, "Операция", self.operation_var,
             [
-                "Авто по формату", "2D → TS", "Full SBS → Half SBS",
+                "Авто по формату", "2D → TS/MP4", "Full SBS → Half SBS",
                 "Half TAB → Half SBS", "Half SBS → Full SBS", "Извлечь аудиодорожки"
             ]
         )
@@ -388,6 +389,29 @@ class App(ctk.CTk):
             dropdown_font=ctk.CTkFont(size=11),
         )
         self.preset_menu.pack(fill="x")
+
+
+        self.fps_frame = ctk.CTkFrame(self.fields_frame, fg_color="transparent")
+        self.fps_label = ctk.CTkLabel(
+            self.fps_frame, text="Частота кадров  ⓘ", anchor="w"
+        )
+        self.fps_label.pack(fill="x")
+        self.fps_label.bind("<Enter>", lambda _event: self._schedule_help_tooltip(
+            self.fps_label, self._fps_help_text
+        ))
+        self.fps_label.bind("<Leave>", self._hide_help_tooltip)
+        self.fps_menu = ctk.CTkOptionMenu(
+            self.fps_frame,
+            values=[
+                "Как в источнике",
+                "23.976", "24", "25", "29.97", "30", "50", "60",
+            ],
+            variable=self.fps_var,
+            height=30,
+            font=ctk.CTkFont(size=11),
+            dropdown_font=ctk.CTkFont(size=11),
+        )
+        self.fps_menu.pack(fill="x")
 
         self.scaling_frame = ctk.CTkFrame(self.conversion_frame, fg_color="transparent")
         self.scaling_label = ctk.CTkLabel(
@@ -461,7 +485,8 @@ class App(ctk.CTk):
 
         self._conversion_field_frames = [
             self.operation_frame, self.encoder_frame, self.container_frame, self.audio_frame,
-            self.quality_frame, self.quality_value_frame, self.preset_frame, self.test_frame,
+            self.quality_frame, self.quality_value_frame, self.preset_frame, self.fps_frame,
+            self.test_frame,
         ]
 
         self.conversion_row3 = ctk.CTkFrame(self.conversion_frame, fg_color="transparent")
@@ -562,6 +587,28 @@ class App(ctk.CTk):
             "за длительность исходного видео."
         )
 
+
+    def _fps_help_text(self):
+        return (
+            "Частота кадров выходного файла.\n\n"
+            "«Как в источнике» — не менять FPS.\n"
+            "Понижение (например 60→24/25/30) отбрасывает лишние кадры — "
+            "это обычная и полезная операция.\n"
+            "Повышение без интерполяции только дублирует кадры: плавности "
+            "не добавляет, файл может стать больше. Для 2D в режиме "
+            "«Авто (Magic)» смена FPS потребует перекодирования."
+        )
+
+    def _fps_target(self):
+        """Parse UI FPS selection into float or None (keep source)."""
+        label = (self.fps_var.get() or "").strip()
+        if not label or label == "Как в источнике":
+            return None
+        try:
+            return float(label.replace(",", "."))
+        except ValueError:
+            return None
+
     def _scaling_mode_code(self):
         return {"Авто (GPU)": "auto", "GPU": "gpu", "CPU": "cpu"}.get(
             self.scaling_mode_var.get(), "auto"
@@ -650,12 +697,8 @@ class App(ctk.CTk):
     def _on_operation_changed(self, selected=None):
         """Обновляет доступность настроек в зависимости от выбранной операции."""
         selected = selected or self.operation_var.get()
-        is_remux = selected == "2D → TS"
+        is_remux = selected == "2D → TS/MP4"
         is_extract = selected == "Извлечь аудиодорожки"
-
-        if is_remux:
-            # Remux всегда создаёт TS, но способ сохранения звука выбирается отдельно.
-            self.container_var.set("MPEG-TS (.ts)")
 
         # Выбор копирования/AC3 общий для всех операций, создающих видео.
         # Извлечение аудиодорожек использует собственный режим сохранения.
@@ -672,15 +715,29 @@ class App(ctk.CTk):
             if not self.test_minutes_entry.winfo_manager():
                 self.test_minutes_entry.pack(fill="x")
 
-        video_state = "disabled" if (is_remux or is_extract) else "normal"
+        # 2D: container / encoder / quality / preset are active.
+        # Scaling is N/A (no stereo geometry change). Extract disables video fields.
+        if is_extract:
+            video_state = "disabled"
+            scaling_state = "disabled"
+            fps_state = "disabled"
+        elif is_remux:
+            video_state = "normal"
+            scaling_state = "disabled"
+            fps_state = "normal"
+        else:
+            video_state = "normal"
+            scaling_state = "normal"
+            fps_state = "normal"
+
         for widget in (
-            self.encoder_menu, self.container_menu, self.quality_menu,
-            self.preset_menu, self.scaling_menu,
+            self.encoder_menu, self.container_menu, self.quality_menu, self.preset_menu,
         ):
             widget.configure(state=video_state)
-        if is_remux:
-            self.container_var.set("MPEG-TS (.ts)")
+        self.scaling_menu.configure(state=scaling_state)
+        self.fps_menu.configure(state=fps_state)
         self._refresh_quality_value_field()
+
 
     def _active_encoder_for_preset(self):
         """Resolve Auto/manual UI selection to nvenc or qsv for preset choices."""
@@ -751,6 +808,10 @@ class App(ctk.CTk):
             device_name = names.get(encoder, "")
         else:
             device_name = self.hw_info.get("name", "Аппаратное устройство не определено")
+        # For 2D → TS/MP4, Auto (Magic) means stream-copy remux (quality N/A).
+        # Any other quality mode enables hardware re-encode controls.
+        is_2d = self.operation_var.get() == "2D → TS/MP4"
+        is_2d_copy = is_2d and self.quality_mode_var.get() == "Авто (Magic)"
         return build_quality_field_help(
             self.quality_mode_var.get(),
             encoder,
@@ -758,7 +819,7 @@ class App(ctk.CTk):
             height=int(self.video_info.get("height", 0) or 0),
             bitrate_bps=int(self.video_info.get("bitrate_bps", 0) or 0),
             duration_seconds=float(self.video_info.get("duration", 0) or 0),
-            remux=self.operation_var.get() == "2D → TS",
+            remux=is_2d_copy,
         )
 
     def _refresh_quality_value_field(self, *, clear=False):
@@ -1693,7 +1754,7 @@ class App(ctk.CTk):
             )
 
         selected_map = {
-            "2D → TS": "remux_2d_to_ts",
+            "2D → TS/MP4": "remux_2d_to_ts",
             "Full SBS → Half SBS": "full_sbs_to_half_sbs",
             "Half TAB → Half SBS": "half_tab_to_half_sbs",
             "Half SBS → Full SBS": "half_sbs_to_full_sbs",
@@ -1894,11 +1955,17 @@ class App(ctk.CTk):
             if operation == "extract_audio_tracks":
                 self._start_audio_extraction()
                 return
-            encoder = None if operation == "remux_2d_to_ts" else self._resolve_encoder()
-            container = "ts" if operation == "remux_2d_to_ts" else (
-                "mp4" if self.container_var.get().startswith("MP4") else "ts"
-            )
-            is_remux = operation == "remux_2d_to_ts"
+            container = "mp4" if self.container_var.get().startswith("MP4") else "ts"
+            is_2d = operation == "remux_2d_to_ts"
+            fps_target = self._fps_target()
+            # 2D + Auto (Magic) = stream copy (encoder=None), unless FPS is changed
+            # (stream copy cannot alter frame rate).
+            if is_2d and self.quality_mode_var.get() == "Авто (Magic)" and fps_target is None:
+                encoder = None
+                quality = QualitySettings()
+            else:
+                encoder = self._resolve_encoder()
+                quality = self._quality_settings()
             audio_mode = "copy" if self.audio_var.get() == "Копировать оригинал" else "ac3"
             test_start = None
             test_duration = None
@@ -1915,10 +1982,11 @@ class App(ctk.CTk):
                 encoder=encoder,
                 container=container,
                 audio_mode=audio_mode,
-                quality=QualitySettings() if is_remux else self._quality_settings(),
+                quality=quality,
                 test_duration_seconds=test_duration,
                 test_start_seconds=test_start,
                 scaling_mode=self._scaling_mode_code(),
+                fps=fps_target,
             )
             source = SourceInfo(
                 height=int(self.video_info.get("height", 0)),
@@ -2747,13 +2815,13 @@ class App(ctk.CTk):
         if vtype.startswith("Не определено") or "не уточнён" in vtype or "не определён" in vtype:
             recommendations.append("• Формат 3D не подтверждён — автоматическую конвертацию пока не выбирать")
             recommendations.append("• Проверьте стереоформат вручную: 2D / Half SBS / Full SBS / Half TAB / Full TAB")
-            recommendations.append("• Для простой перепаковки в TS без изменения изображения можно вручную выбрать «2D → TS»")
+            recommendations.append("• Для простой перепаковки в TS без изменения изображения можно вручную выбрать «2D → TS/MP4»")
         elif vtype == "Full SBS" or vtype.startswith("Full SBS ("):
             recommendations.append("• Конвертировать Full SBS → Half SBS (если нужна уменьшенная ширина) ")
             recommendations.append("• Либо перепаковать без перекодирования, если менять формат не требуется")
         elif vtype == "Half SBS":
             recommendations.append("• Конвертировать Half SBS → Full SBS (увеличение ширины каждого глаза в 2 раза)")
-            recommendations.append("• Если увеличение не требуется, выберите «2D → TS» для перепаковки без перекодирования")
+            recommendations.append("• Если увеличение не требуется, выберите «2D → TS/MP4» для перепаковки без перекодирования")
         elif vtype == "Half TAB":
             recommendations.append("• Подтверждён Half TAB (Half Over-Under)")
             recommendations.append("• Для преобразования в SBS: Half TAB → Half SBS")

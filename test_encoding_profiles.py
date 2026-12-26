@@ -47,6 +47,25 @@ class EncodingProfileTests(unittest.TestCase):
         self.assertIn("448k", plan.command)
         self.assertEqual(plan.command[plan.command.index("-c:a") + 1], "ac3")
 
+    def test_2d_to_ts_explicitly_maps_all_audio_streams_and_metadata(self):
+        plan = self.plan("remux_2d_to_ts")
+        pairs = list(zip(plan.command, plan.command[1:]))
+        self.assertIn(("-map", "0:v:0"), pairs)
+        self.assertIn(("-map", "0:a?"), pairs)
+        self.assertEqual(plan.command.count("-map"), 2)
+        self.assertIn(("-map_metadata", "0"), pairs)
+        self.assertIn(("-map_chapters", "0"), pairs)
+
+    def test_2d_to_ts_maps_all_audio_for_both_audio_modes(self):
+        for audio_mode in ("copy", "ac3"):
+            with self.subTest(audio_mode=audio_mode):
+                plan = self.plan("remux_2d_to_ts", audio_mode=audio_mode)
+                self.assertIn("0:a?", plan.command)
+                self.assertEqual(
+                    plan.command[plan.command.index("-c:a") + 1],
+                    "copy" if audio_mode == "copy" else "ac3",
+                )
+
     def test_2d_to_ts_can_copy_original_audio(self):
         plan = self.plan("remux_2d_to_ts", audio_mode="copy")
         self.assertEqual(plan.command[plan.command.index("-c:a") + 1], "copy")
@@ -106,39 +125,34 @@ class EncodingProfileTests(unittest.TestCase):
         self.assertIn("p5", plan.command)
 
 
-    def test_half_sbs_to_full_sbs_nvenc_uses_cuda_upscale(self):
+    def test_half_sbs_to_full_sbs_nvenc_uses_shared_software_geometry(self):
         source = SourceInfo(height=1080, bitrate_bps=12_000_000, duration_seconds=600, width=1920)
-        with patch("encoding_profiles._ffmpeg_supports_filter", return_value=True):
-            plan = self.plan("half_sbs_to_full_sbs", "nvenc", source=source)
-        self.assertIn("-hwaccel", plan.command)
-        self.assertEqual(plan.command[plan.command.index("-hwaccel") + 1], "cuda")
+        plan = self.plan("half_sbs_to_full_sbs", "nvenc", source=source)
+        self.assertIn("nvdec", plan.command)
         graph = plan.command[plan.command.index("-filter_complex") + 1]
-        self.assertEqual(graph.count("scale_cuda="), 3)
-        self.assertEqual(graph.count("overlay_cuda="), 2)
         self.assertIn("crop=iw/2:ih:0:0", graph)
         self.assertIn("crop=iw/2:ih:iw/2:0", graph)
-        self.assertIn("scale_cuda=1920:1080:interp_algo=lanczos:format=nv12", graph)
+        self.assertEqual(graph.count("scale="), 2)
+        self.assertIn("scale=1920:1080:flags=lanczos", graph)
+        self.assertIn("hstack=inputs=2", graph)
+        self.assertNotIn("overlay_cuda", graph)
         self.assertIn("h264_nvenc", plan.command)
         self.assertEqual(plan.command[plan.command.index("-aspect") + 1], "32:9")
         self.assertIn("stereo_mode=left_right", plan.command)
         self.assertEqual(Path(plan.output_path).name, "sample_Full_SBS.ts")
-        self.assertIn("NVIDIA CUDA per-eye upscale + overlay_cuda", plan.summary)
-
-    def test_half_sbs_to_full_sbs_qsv_uses_vpp_upscale(self):
+        self.assertIn("stable geometry", plan.summary)
+    def test_half_sbs_to_full_sbs_qsv_uses_shared_software_geometry(self):
         source = SourceInfo(height=1080, bitrate_bps=12_000_000, duration_seconds=600, width=1920)
-        with patch("encoding_profiles._ffmpeg_supports_filter", return_value=True):
-            plan = self.plan("half_sbs_to_full_sbs", "qsv", source=source)
-        self.assertEqual(plan.command[plan.command.index("-hwaccel") + 1], "qsv")
-        self.assertEqual(
-            plan.command[plan.command.index("-hwaccel_output_format") + 1], "qsv"
-        )
+        plan = self.plan("half_sbs_to_full_sbs", "qsv", source=source)
+        graph = plan.command[plan.command.index("-filter_complex") + 1]
+        self.assertNotIn("-hwaccel", plan.command)
+        self.assertIn("crop=iw/2:ih:0:0", graph)
+        self.assertIn("crop=iw/2:ih:iw/2:0", graph)
+        self.assertEqual(graph.count("scale="), 2)
+        self.assertIn("hstack=inputs=2", graph)
         self.assertIn("h264_qsv", plan.command)
         self.assertEqual(plan.command[plan.command.index("-aspect") + 1], "32:9")
-        graph = plan.command[plan.command.index("-filter_complex") + 1]
-        self.assertEqual(graph.count("vpp_qsv="), 2)
-        self.assertIn("hstack_qsv=inputs=2:height=1080", graph)
-        self.assertIn("Intel VPP per-eye upscale + hstack_qsv", plan.summary)
-
+        self.assertIn("stable geometry", plan.summary)
     def test_half_sbs_to_full_sbs_nvenc_cpu_mode_uses_lanczos(self):
         source = SourceInfo(height=720, bitrate_bps=8_000_000, duration_seconds=300, width=1280)
         with patch("encoding_profiles._ffmpeg_supports_filter", side_effect=AssertionError("filter probe should be skipped")):
@@ -152,37 +166,30 @@ class EncodingProfileTests(unittest.TestCase):
         self.assertIn("h264_nvenc", plan.command)
         self.assertEqual(Path(plan.output_path).name, "sample_Full_SBS.ts")
 
-    def test_half_sbs_to_full_sbs_auto_falls_back_when_gpu_filter_missing(self):
+    def test_half_sbs_to_full_sbs_auto_uses_shared_software_geometry(self):
         source = SourceInfo(height=1080, bitrate_bps=12_000_000, duration_seconds=600, width=1920)
-        with patch("encoding_profiles._ffmpeg_supports_filter", return_value=False):
+        with patch("encoding_profiles._ffmpeg_supports_filter", side_effect=AssertionError("GPU filter probe should be skipped")):
             plan = self.plan("half_sbs_to_full_sbs", "nvenc", source=source)
         graph = plan.command[plan.command.index("-filter_complex") + 1]
         self.assertEqual(graph.count("scale="), 2)
         self.assertIn("hstack=inputs=2", graph)
-        self.assertIn("software Lanczos fallback (GPU scaling unavailable)", plan.summary)
-
-    def test_half_sbs_to_full_sbs_nvenc_falls_back_if_overlay_cuda_is_missing(self):
+        self.assertIn("stable geometry", plan.summary)
+    def test_half_sbs_to_full_sbs_nvenc_does_not_use_cuda_overlay(self):
         source = SourceInfo(height=1080, bitrate_bps=12_000_000, duration_seconds=600, width=1920)
-        def supports(_ffmpeg, filter_name):
-            return filter_name == "scale_cuda"  # overlay_cuda deliberately absent
-        with patch("encoding_profiles._ffmpeg_supports_filter", side_effect=supports):
+        with patch("encoding_profiles._ffmpeg_supports_filter", side_effect=AssertionError("GPU filter probe should be skipped")):
             plan = self.plan("half_sbs_to_full_sbs", "nvenc", source=source)
         graph = plan.command[plan.command.index("-filter_complex") + 1]
         self.assertIn("hstack=inputs=2", graph)
         self.assertNotIn("overlay_cuda", graph)
-        self.assertIn("software Lanczos fallback (GPU scaling unavailable)", plan.summary)
-
-    def test_half_sbs_to_full_sbs_qsv_falls_back_if_hstack_qsv_is_missing(self):
+        self.assertIn("stable geometry", plan.summary)
+    def test_half_sbs_to_full_sbs_qsv_does_not_use_qsv_hstack(self):
         source = SourceInfo(height=1080, bitrate_bps=12_000_000, duration_seconds=600, width=1920)
-        def supports(_ffmpeg, filter_name):
-            return filter_name == "vpp_qsv"  # hstack_qsv deliberately absent
-        with patch("encoding_profiles._ffmpeg_supports_filter", side_effect=supports):
+        with patch("encoding_profiles._ffmpeg_supports_filter", side_effect=AssertionError("GPU filter probe should be skipped")):
             plan = self.plan("half_sbs_to_full_sbs", "qsv", source=source)
         graph = plan.command[plan.command.index("-filter_complex") + 1]
         self.assertIn("hstack=inputs=2", graph)
         self.assertNotIn("hstack_qsv", graph)
-        self.assertIn("software Lanczos fallback (GPU scaling unavailable)", plan.summary)
-
+        self.assertIn("stable geometry", plan.summary)
     def test_half_sbs_to_full_sbs_requires_gpu_filter_in_forced_gpu_mode(self):
         source = SourceInfo(height=1080, bitrate_bps=12_000_000, duration_seconds=600, width=1920)
         with patch("encoding_profiles._ffmpeg_supports_filter", return_value=False):
@@ -191,12 +198,12 @@ class EncodingProfileTests(unittest.TestCase):
 
     def test_half_sbs_to_full_sbs_scales_actual_source_dimensions(self):
         source = SourceInfo(height=720, bitrate_bps=8_000_000, duration_seconds=300, width=1280)
-        with patch("encoding_profiles._ffmpeg_supports_filter", return_value=True):
+        with patch("encoding_profiles._ffmpeg_supports_filter", side_effect=AssertionError("GPU filter probe should be skipped")):
             plan = self.plan("half_sbs_to_full_sbs", "qsv", source=source)
         graph = plan.command[plan.command.index("-filter_complex") + 1]
-        self.assertIn("w=1280:h=720:format=nv12", graph)
-        self.assertIn("hstack_qsv=inputs=2:height=720", graph)
-
+        self.assertIn("scale=1280:720:flags=lanczos", graph)
+        self.assertEqual(graph.count("scale="), 2)
+        self.assertIn("hstack=inputs=2", graph)
     def test_half_sbs_to_full_sbs_keeps_source_fps_without_forced_level(self):
         source = SourceInfo(height=1080, bitrate_bps=18_000_000, duration_seconds=300, width=1920)
         with patch("encoding_profiles._ffmpeg_supports_filter", return_value=True):

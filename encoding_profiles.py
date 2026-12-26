@@ -69,6 +69,7 @@ class ConversionSettings:
     output_path: Optional[str] = None
     ffmpeg_path: Optional[str] = None
     scaling_mode: ScalingMode = "auto"  # auto = GPU when available; gpu = require GPU; cpu = software Lanczos
+    fps: Optional[float] = None  # None = keep source rate; otherwise target FPS (e.g. 24, 25, 30, 60)
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,42 @@ class ConversionPlan:
 
 class ProfileError(ValueError):
     """Raised when the selected profile/settings are inconsistent."""
+
+
+def _normalize_fps(fps: Optional[float]) -> Optional[float]:
+    """Return a positive FPS value or None to keep the source rate."""
+    if fps is None:
+        return None
+    value = float(fps)
+    if value <= 0:
+        raise ProfileError("Частота кадров должна быть больше нуля.")
+    if value > 120:
+        raise ProfileError("Частота кадров выше 120 fps не поддерживается.")
+    return value
+
+
+def _append_output_fps(command: list[str], fps: Optional[float]) -> list[str]:
+    """Insert -r before the final output path when a target FPS is requested."""
+    target = _normalize_fps(fps)
+    if target is None:
+        return command
+    if not command:
+        return command
+    # command ends with ... -y output
+    output = command[-1]
+    body = command[:-1]
+    if body and body[-1] == "-y":
+        body = body[:-1]
+        return body + ["-r", f"{target:g}", "-y", output]
+    return body + ["-r", f"{target:g}", output]
+
+
+def _fps_summary(fps: Optional[float]) -> str:
+    target = _normalize_fps(fps)
+    if target is None:
+        return "FPS source"
+    return f"FPS {target:g}"
+
 
 
 @lru_cache(maxsize=16)
@@ -115,7 +152,7 @@ def _ffmpeg_supports_filter(ffmpeg_path: str, filter_name: str) -> bool:
 
 
 OPERATION_LABELS = {
-    "remux_2d_to_ts": "2D → TS (перепаковка без перекодирования)",
+    "remux_2d_to_ts": "2D → TS/MP4 (перепаковка или перекодирование)",
     "full_sbs_to_half_sbs": "Full SBS → Half SBS",
     "half_tab_to_half_sbs": "Half TAB → Half SBS",
     "half_sbs_to_full_sbs": "Half SBS → Full SBS",
@@ -344,7 +381,10 @@ def _output_stem_for_sbs(source: Path) -> str:
 def _default_output_path(settings: ConversionSettings) -> str:
     source = Path(settings.input_path)
     if settings.operation == "remux_2d_to_ts":
-        return str(source.with_name(f"{source.stem}_Remux.ts"))
+        ext = (settings.container or "ts").lower()
+        if ext not in ("mp4", "ts"):
+            ext = "ts"
+        return str(source.with_name(f"{source.stem}_Remux.{ext}"))
 
     ext = settings.container.lower()
     if settings.operation in ("full_sbs_to_half_sbs", "half_tab_to_half_sbs"):
@@ -370,8 +410,16 @@ def build_conversion_plan(settings: ConversionSettings, source: SourceInfo) -> C
     if not Path(input_path).is_file():
         raise ProfileError(f"Исходный файл не найден: {input_path}")
 
-    # The first BAT is a true remux: no video/audio encoding and TS only.
+    # 2D path: pure remux (video copy) OR hardware re-encode to TS/MP4.
+    # - encoder is None  -> stream copy (no quality/preset applied)
+    # - encoder nvenc/qsv -> full rate-control path, no stereo geometry filters
     if settings.operation == "remux_2d_to_ts":
+        container = (settings.container or "ts").lower()
+        if container not in ("mp4", "ts"):
+            raise ProfileError("Для 2D доступны только контейнеры MP4 и MPEG-TS.")
+        if settings.audio_mode not in ("ac3", "copy"):
+            raise ProfileError("Неизвестный режим аудио. Используйте AC3 448k или Copy.")
+
         output = settings.output_path or _default_output_path(settings)
         command = [ffmpeg, "-hide_banner", "-loglevel", "error"]
         if settings.test_start_seconds is not None:
@@ -379,19 +427,92 @@ def build_conversion_plan(settings: ConversionSettings, source: SourceInfo) -> C
                 raise ProfileError("Время начала тестового фрагмента не может быть отрицательным.")
             if settings.test_start_seconds:
                 command += ["-ss", str(int(settings.test_start_seconds))]
-        command += ["-i", input_path, "-c:v", "copy"]
+
+        # ---- Pure remux (no video re-encode) ----
+        if settings.encoder is None:
+            command += [
+                "-i", input_path,
+                "-map", "0:v:0",
+                "-map", "0:a?",
+                "-map", "0:s?",
+                "-c:v", "copy",
+                "-map_metadata", "0",
+                "-map_chapters", "0",
+            ]
+            if settings.audio_mode == "ac3":
+                command += ["-c:a", "ac3", "-b:a", "448k"]
+            else:
+                command += ["-c:a", "copy"]
+            if container == "mp4":
+                command += ["-c:s", "mov_text", "-brand", "mp42", "-movflags", "+faststart"]
+            else:
+                command += ["-c:s", "copy"]
+            if settings.test_duration_seconds is not None:
+                if settings.test_duration_seconds <= 0:
+                    raise ProfileError("Длительность тестового фрагмента должна быть больше нуля.")
+                command += ["-t", str(int(settings.test_duration_seconds))]
+            command += ["-progress", "pipe:1", "-nostats", "-y", output]
+            if _normalize_fps(settings.fps) is not None:
+                raise ProfileError(
+                    "Смена FPS невозможна при stream copy. Выберите режим качества "
+                    "VBR/CQ/CBR (не «Авто Magic»), чтобы включить перекодирование."
+                )
+            audio_summary = "audio AC3 448 kbps" if settings.audio_mode == "ac3" else "audio copy"
+            return ConversionPlan(
+                command, output, settings.operation, "copy",
+                f"Video copy; {audio_summary}; {container.upper()} remux; {_fps_summary(settings.fps)}",
+            )
+
+        # ---- Hardware re-encode (NVENC / QSV), plain 2D, no stereo filters ----
+        if settings.encoder not in ("nvenc", "qsv"):
+            raise ProfileError("Для перекодирования 2D выберите NVIDIA NVENC или Intel QSV.")
+
+        quality_args, default_preset, quality_description = _rate_control_args(
+            settings.encoder, settings.quality, source
+        )
+        preset = _validate_preset(settings.encoder, settings.quality.preset or default_preset)
+
+        if settings.encoder == "nvenc":
+            command += ["-hwaccel", "nvdec"]
+        # QSV: let the encoder pull system memory frames; geometry is identity.
+
+        command += ["-i", input_path]
+        command += [
+            "-map", "0:v:0",
+            "-map", "0:a?",
+            "-map", "0:s?",
+        ]
+        if settings.encoder == "nvenc":
+            command += ["-c:v", "h264_nvenc", "-preset", preset, "-tune", "hq"]
+        else:
+            command += ["-c:v", "h264_qsv", "-preset", preset]
+        command += quality_args
+        command += ["-profile:v", "high"]
+
         if settings.audio_mode == "ac3":
             command += ["-c:a", "ac3", "-b:a", "448k"]
-        elif settings.audio_mode == "copy":
-            command += ["-c:a", "copy"]
         else:
-            raise ProfileError("Неизвестный режим аудио. Используйте AC3 448k или Copy.")
+            command += ["-c:a", "copy"]
+
+        if container == "mp4":
+            command += ["-c:s", "mov_text", "-brand", "mp42", "-movflags", "+faststart"]
+        else:
+            command += ["-c:s", "copy"]
+
         if settings.test_duration_seconds is not None:
             if settings.test_duration_seconds <= 0:
                 raise ProfileError("Длительность тестового фрагмента должна быть больше нуля.")
             command += ["-t", str(int(settings.test_duration_seconds))]
+
         command += ["-progress", "pipe:1", "-nostats", "-y", output]
-        return ConversionPlan(command, output, settings.operation, "copy", "Video/audio copy; MPEG-TS remux")
+        command = _append_output_fps(command, settings.fps)
+        encoder_name = "NVIDIA NVENC" if settings.encoder == "nvenc" else "Intel Quick Sync Video (QSV)"
+        audio_summary = "audio AC3 448 kbps" if settings.audio_mode == "ac3" else "audio copy"
+        return ConversionPlan(
+            command, output, settings.operation, encoder_name,
+            f"2D re-encode; {encoder_name}; {quality_description}; "
+            f"{audio_summary}; {container.upper()}; {_fps_summary(settings.fps)}",
+        )
 
     if settings.operation not in (
         "full_sbs_to_half_sbs", "half_tab_to_half_sbs", "half_sbs_to_full_sbs"
@@ -437,26 +558,25 @@ def build_conversion_plan(settings: ConversionSettings, source: SourceInfo) -> C
         and _ffmpeg_supports_filter(ffmpeg, "vpp_qsv")
         and _ffmpeg_supports_filter(ffmpeg, "hstack_qsv")
     )
-    use_cuda_upscale = (
-        wants_gpu_scaling and settings.encoder == "nvenc" and is_half_sbs
-        and _ffmpeg_supports_filter(ffmpeg, "scale_cuda")
-        and _ffmpeg_supports_filter(ffmpeg, "overlay_cuda")
-    )
-    use_qsv_upscale = (
-        wants_gpu_scaling and settings.encoder == "qsv" and is_half_sbs
-        and _ffmpeg_supports_filter(ffmpeg, "vpp_qsv")
-        and _ffmpeg_supports_filter(ffmpeg, "hstack_qsv")
-    )
+    # Half SBS -> Full SBS deliberately uses one shared software geometry path.
+    # CUDA crop/overlay and QSV VPP paths produced wrong eye packing on many
+    # FFmpeg builds (classic symptom: four panels L|R|L|R). Keep hardware
+    # encode (NVENC/QSV) + NVDEC/QSV decode where possible, but always crop,
+    # upscale and hstack on CPU with Lanczos for this operation.
+    use_cuda_upscale = False
+    use_qsv_upscale = False
     hardware_scaling_available = any((
         use_cuda_scale, use_cuda_tab, use_qsv_scale, use_qsv_tab,
         use_cuda_upscale, use_qsv_upscale,
     ))
 
-    if scaling_mode == "gpu" and not hardware_scaling_available:
+    # Forced GPU must not block Half SBS -> Full SBS: geometry is intentionally
+    # software, while NVENC/QSV still does the heavy encode work on the GPU.
+    if scaling_mode == "gpu" and not hardware_scaling_available and not is_half_sbs:
         if settings.encoder == "nvenc":
-            required_filters = "scale_cuda и overlay_cuda" if (is_half_tab or is_half_sbs) else "scale_cuda"
+            required_filters = "scale_cuda и overlay_cuda" if is_half_tab else "scale_cuda"
         else:
-            required_filters = "vpp_qsv и hstack_qsv" if (is_half_tab or is_half_sbs) else "vpp_qsv"
+            required_filters = "vpp_qsv и hstack_qsv" if is_half_tab else "vpp_qsv"
         raise ProfileError(
             "Принудительное GPU-масштабирование недоступно для выбранной операции. "
             f"В установленной сборке FFmpeg необходимы фильтры: {required_filters}. "
@@ -545,6 +665,7 @@ def build_conversion_plan(settings: ConversionSettings, source: SourceInfo) -> C
         command += ["-t", str(int(settings.test_duration_seconds))]
 
     command += ["-progress", "pipe:1", "-nostats", "-y", output]
+    command = _append_output_fps(command, settings.fps)
     encoder_name = "NVIDIA NVENC" if settings.encoder == "nvenc" else "Intel Quick Sync Video (QSV)"
     if use_cuda_upscale:
         processing_path = "NVIDIA CUDA per-eye upscale + overlay_cuda"
@@ -558,6 +679,11 @@ def build_conversion_plan(settings: ConversionSettings, source: SourceInfo) -> C
         processing_path = "Intel VPP hardware scaling"
     elif use_qsv_tab:
         processing_path = "Intel VPP crop/scale + hstack_qsv"
+    elif is_half_sbs:
+        processing_path = (
+            "CPU Lanczos per-eye crop/scale/hstack + hardware encode "
+            "(GPU filter upscale disabled for correct Full SBS)"
+        )
     elif scaling_mode == "cpu":
         processing_path = "software Lanczos scaling (user-selected CPU)"
     else:
@@ -565,5 +691,6 @@ def build_conversion_plan(settings: ConversionSettings, source: SourceInfo) -> C
     return ConversionPlan(
         command, output, settings.operation, encoder_name,
         f"{OPERATION_LABELS[settings.operation]}; {encoder_name}; "
-        f"{processing_path}; {quality_description}; {container.upper()}"
+        f"{processing_path}; {quality_description}; {container.upper()}; "
+        f"{_fps_summary(settings.fps)}"
     )
