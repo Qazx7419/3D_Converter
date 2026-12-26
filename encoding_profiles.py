@@ -36,9 +36,16 @@ Operation = Literal[
     "full_sbs_to_half_sbs",
     "half_tab_to_half_sbs",
     "half_sbs_to_full_sbs",
+    "full_sbs_to_anaglyph",
+    "half_sbs_to_anaglyph",
+    "half_tab_to_anaglyph",
 ]
 QualityMode = Literal["auto", "vbr_mbps", "vbr_mbytes", "target_size", "quality", "cbr_mbps"]
 ScalingMode = Literal["auto", "gpu", "cpu"]
+AnaglyphMode = Literal[
+    "arcd", "arcc", "arch", "arcg",  # red-cyan (FFmpeg stereo3d)
+    "agmd", "agmc", "agmh", "agmg",  # green-magenta
+]
 
 
 @dataclass(frozen=True)
@@ -70,6 +77,7 @@ class ConversionSettings:
     ffmpeg_path: Optional[str] = None
     scaling_mode: ScalingMode = "auto"  # auto = GPU when available; gpu = require GPU; cpu = software Lanczos
     fps: Optional[float] = None  # None = keep source rate; otherwise target FPS (e.g. 24, 25, 30, 60)
+    anaglyph_mode: AnaglyphMode = "arcd"  # Dubois red-cyan by default
 
 
 @dataclass(frozen=True)
@@ -84,6 +92,32 @@ class ConversionPlan:
 class ProfileError(ValueError):
     """Raised when the selected profile/settings are inconsistent."""
 
+
+
+def _anaglyph_stereo_in(operation: Operation) -> str:
+    """Map converter operation to FFmpeg stereo3d input layout code."""
+    mapping = {
+        "full_sbs_to_anaglyph": "sbsl",   # full side-by-side, left first
+        "half_sbs_to_anaglyph": "sbs2l",  # half side-by-side, left first
+        "half_tab_to_anaglyph": "ab2l",   # half over-under / top-bottom, top=left
+    }
+    code = mapping.get(operation)
+    if not code:
+        raise ProfileError(f"Операция не является конвертацией в анаглиф: {operation}")
+    return code
+
+
+def _anaglyph_filter(operation: Operation, mode: str, pixel_format: str = "yuv420p") -> str:
+    """Build stereo3d filter: packed stereo -> monoscopic anaglyph frame."""
+    mode = (mode or "arcd").strip().lower()
+    if mode not in ANAGLYPH_MODE_LABELS:
+        raise ProfileError(
+            f"Неизвестный режим анаглифа: {mode}. "
+            f"Доступны: {', '.join(ANAGLYPH_MODE_LABELS)}"
+        )
+    stereo_in = _anaglyph_stereo_in(operation)
+    # stereo3d outputs a single 2D frame; force encoder-friendly pixel format.
+    return f"stereo3d={stereo_in}:{mode},format={pixel_format}"
 
 def _normalize_fps(fps: Optional[float]) -> Optional[float]:
     """Return a positive FPS value or None to keep the source rate."""
@@ -156,6 +190,20 @@ OPERATION_LABELS = {
     "full_sbs_to_half_sbs": "Full SBS → Half SBS",
     "half_tab_to_half_sbs": "Half TAB → Half SBS",
     "half_sbs_to_full_sbs": "Half SBS → Full SBS",
+    "full_sbs_to_anaglyph": "Full SBS → Анаглиф",
+    "half_sbs_to_anaglyph": "Half SBS → Анаглиф",
+    "half_tab_to_anaglyph": "Half TAB → Анаглиф",
+}
+
+ANAGLYPH_MODE_LABELS = {
+    "arcd": "Red-Cyan Dubois (рекомендуется)",
+    "arcc": "Red-Cyan Color",
+    "arch": "Red-Cyan Half-Color",
+    "arcg": "Red-Cyan Gray",
+    "agmd": "Green-Magenta Dubois",
+    "agmc": "Green-Magenta Color",
+    "agmh": "Green-Magenta Half-Color",
+    "agmg": "Green-Magenta Gray",
 }
 
 
@@ -397,6 +445,12 @@ def _default_output_path(settings: ConversionSettings) -> str:
         output_stem = _output_stem_for_sbs(source)
         return str(source.with_name(f"{output_stem}_Full_SBS.{ext}"))
 
+    if settings.operation in (
+        "full_sbs_to_anaglyph", "half_sbs_to_anaglyph", "half_tab_to_anaglyph"
+    ):
+        output_stem = _output_stem_for_sbs(source)
+        return str(source.with_name(f"{output_stem}_Anaglyph.{ext}"))
+
     raise ProfileError(f"Неизвестная операция для формирования имени файла: {settings.operation}")
 
 
@@ -514,8 +568,12 @@ def build_conversion_plan(settings: ConversionSettings, source: SourceInfo) -> C
             f"{audio_summary}; {container.upper()}; {_fps_summary(settings.fps)}",
         )
 
+    is_anaglyph = settings.operation in (
+        "full_sbs_to_anaglyph", "half_sbs_to_anaglyph", "half_tab_to_anaglyph"
+    )
     if settings.operation not in (
-        "full_sbs_to_half_sbs", "half_tab_to_half_sbs", "half_sbs_to_full_sbs"
+        "full_sbs_to_half_sbs", "half_tab_to_half_sbs", "half_sbs_to_full_sbs",
+        "full_sbs_to_anaglyph", "half_sbs_to_anaglyph", "half_tab_to_anaglyph",
     ):
         raise ProfileError(f"Неизвестная операция: {settings.operation}")
     if settings.encoder not in ("nvenc", "qsv"):
@@ -534,6 +592,54 @@ def build_conversion_plan(settings: ConversionSettings, source: SourceInfo) -> C
     is_full_sbs = settings.operation == "full_sbs_to_half_sbs"
     is_half_tab = settings.operation == "half_tab_to_half_sbs"
     is_half_sbs = settings.operation == "half_sbs_to_full_sbs"
+
+    # ---- Anaglyph path: stereo3d on system memory, then NVENC/QSV encode ----
+    if is_anaglyph:
+        if settings.encoder == "nvenc":
+            command += ["-hwaccel", "nvdec"]
+        # QSV: decode in system memory, stereo3d is a pure software filter.
+        if settings.test_start_seconds is not None:
+            if settings.test_start_seconds < 0:
+                raise ProfileError("Время начала тестового фрагмента не может быть отрицательным.")
+            if settings.test_start_seconds:
+                command += ["-ss", str(int(settings.test_start_seconds))]
+        pixel_format = "yuv420p" if settings.encoder == "nvenc" else "nv12"
+        vf = _anaglyph_filter(settings.operation, settings.anaglyph_mode, pixel_format)
+        command += [
+            "-i", input_path,
+            "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?",
+            "-vf", vf,
+        ]
+        if settings.encoder == "nvenc":
+            command += ["-c:v", "h264_nvenc", "-preset", preset, "-tune", "hq"]
+        else:
+            command += ["-c:v", "h264_qsv", "-preset", preset]
+        command += quality_args
+        command += ["-profile:v", "high"]
+        # Anaglyph is monoscopic 2D — no stereo_mode metadata.
+        if settings.audio_mode == "ac3":
+            command += ["-c:a", "ac3", "-b:a", "448k"]
+        else:
+            command += ["-c:a", "copy"]
+        if container == "mp4":
+            command += ["-c:s", "mov_text", "-brand", "mp42", "-movflags", "+faststart"]
+        else:
+            command += ["-c:s", "copy"]
+        if settings.test_duration_seconds is not None:
+            if settings.test_duration_seconds <= 0:
+                raise ProfileError("Длительность тестового фрагмента должна быть больше нуля.")
+            command += ["-t", str(int(settings.test_duration_seconds))]
+        command += ["-progress", "pipe:1", "-nostats", "-y", output]
+        command = _append_output_fps(command, settings.fps)
+        encoder_name = "NVIDIA NVENC" if settings.encoder == "nvenc" else "Intel Quick Sync Video (QSV)"
+        mode_label = ANAGLYPH_MODE_LABELS.get(settings.anaglyph_mode, settings.anaglyph_mode)
+        return ConversionPlan(
+            command, output, settings.operation, encoder_name,
+            f"{OPERATION_LABELS[settings.operation]}; {encoder_name}; "
+            f"stereo3d → {mode_label}; {quality_description}; {container.upper()}; "
+            f"{_fps_summary(settings.fps)}",
+        )
+
 
     scaling_mode = str(settings.scaling_mode or "auto").strip().lower()
     if scaling_mode not in {"auto", "gpu", "cpu"}:

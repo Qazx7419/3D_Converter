@@ -323,6 +323,7 @@ class App(ctk.CTk):
         self._last_quality_mode_label = self.quality_mode_var.get()
         self.scaling_mode_var = tk.StringVar(master=self, value=self._saved_scaling_mode)
         self.fps_var = tk.StringVar(master=self, value="Как в источнике")
+        self.anaglyph_var = tk.StringVar(master=self, value="Red-Cyan Dubois (рекомендуется)")
 
         self.fields_frame = ctk.CTkFrame(self.conversion_frame, fg_color="transparent")
         self.fields_frame.grid(row=1, column=0, sticky="ew", padx=7, pady=(0, 2))
@@ -330,8 +331,10 @@ class App(ctk.CTk):
         self.operation_frame, self.operation_menu = self._make_option(
             self.fields_frame, "Операция", self.operation_var,
             [
-                "Авто по формату", "2D → TS/MP4", "Full SBS → Half SBS",
-                "Half TAB → Half SBS", "Half SBS → Full SBS", "Извлечь аудиодорожки"
+                "Авто по формату", "2D → TS/MP4",
+                "Full SBS → Half SBS", "Half TAB → Half SBS", "Half SBS → Full SBS",
+                "Full SBS → Анаглиф", "Half SBS → Анаглиф", "Half TAB → Анаглиф",
+                "Извлечь аудиодорожки",
             ]
         )
         self.operation_menu.configure(command=self._on_operation_changed)
@@ -390,6 +393,35 @@ class App(ctk.CTk):
         )
         self.preset_menu.pack(fill="x")
 
+
+
+        self.anaglyph_frame = ctk.CTkFrame(self.fields_frame, fg_color="transparent")
+        self.anaglyph_label = ctk.CTkLabel(
+            self.anaglyph_frame, text="Тип анаглифа  ⓘ", anchor="w"
+        )
+        self.anaglyph_label.pack(fill="x")
+        self.anaglyph_label.bind("<Enter>", lambda _event: self._schedule_help_tooltip(
+            self.anaglyph_label, self._anaglyph_help_text
+        ))
+        self.anaglyph_label.bind("<Leave>", self._hide_help_tooltip)
+        self.anaglyph_menu = ctk.CTkOptionMenu(
+            self.anaglyph_frame,
+            values=[
+                "Red-Cyan Dubois (рекомендуется)",
+                "Red-Cyan Color",
+                "Red-Cyan Half-Color",
+                "Red-Cyan Gray",
+                "Green-Magenta Dubois",
+                "Green-Magenta Color",
+                "Green-Magenta Half-Color",
+                "Green-Magenta Gray",
+            ],
+            variable=self.anaglyph_var,
+            height=30,
+            font=ctk.CTkFont(size=11),
+            dropdown_font=ctk.CTkFont(size=11),
+        )
+        self.anaglyph_menu.pack(fill="x")
 
         self.fps_frame = ctk.CTkFrame(self.fields_frame, fg_color="transparent")
         self.fps_label = ctk.CTkLabel(
@@ -486,7 +518,7 @@ class App(ctk.CTk):
         self._conversion_field_frames = [
             self.operation_frame, self.encoder_frame, self.container_frame, self.audio_frame,
             self.quality_frame, self.quality_value_frame, self.preset_frame, self.fps_frame,
-            self.test_frame,
+            self.anaglyph_frame, self.test_frame,
         ]
 
         self.conversion_row3 = ctk.CTkFrame(self.conversion_frame, fg_color="transparent")
@@ -587,6 +619,31 @@ class App(ctk.CTk):
             "за длительность исходного видео."
         )
 
+
+
+    def _anaglyph_help_text(self):
+        return (
+            "Алгоритм сборки анаглифа из стереопары.\n\n"
+            "Red-Cyan Dubois — лучший выбор для красно-голубых очков: "
+            "меньше ghosting.\n"
+            "Gray/Half-Color/Color — более простые схемы.\n"
+            "Green-Magenta — для зелёно-пурпурных очков.\n\n"
+            "На выходе обычное 2D-видео; стерео-метаданные не пишутся."
+        )
+
+    def _anaglyph_mode_code(self):
+        label = (self.anaglyph_var.get() or "").strip()
+        mapping = {
+            "Red-Cyan Dubois (рекомендуется)": "arcd",
+            "Red-Cyan Color": "arcc",
+            "Red-Cyan Half-Color": "arch",
+            "Red-Cyan Gray": "arcg",
+            "Green-Magenta Dubois": "agmd",
+            "Green-Magenta Color": "agmc",
+            "Green-Magenta Half-Color": "agmh",
+            "Green-Magenta Gray": "agmg",
+        }
+        return mapping.get(label, "arcd")
 
     def _fps_help_text(self):
         return (
@@ -699,6 +756,9 @@ class App(ctk.CTk):
         selected = selected or self.operation_var.get()
         is_remux = selected == "2D → TS/MP4"
         is_extract = selected == "Извлечь аудиодорожки"
+        is_anaglyph = selected in (
+            "Full SBS → Анаглиф", "Half SBS → Анаглиф", "Half TAB → Анаглиф"
+        )
 
         # Выбор копирования/AC3 общий для всех операций, создающих видео.
         # Извлечение аудиодорожек использует собственный режим сохранения.
@@ -721,14 +781,22 @@ class App(ctk.CTk):
             video_state = "disabled"
             scaling_state = "disabled"
             fps_state = "disabled"
+            anaglyph_state = "disabled"
         elif is_remux:
             video_state = "normal"
             scaling_state = "disabled"
             fps_state = "normal"
+            anaglyph_state = "disabled"
+        elif is_anaglyph:
+            video_state = "normal"
+            scaling_state = "disabled"  # stereo3d handles layout; no scale switch
+            fps_state = "normal"
+            anaglyph_state = "normal"
         else:
             video_state = "normal"
             scaling_state = "normal"
             fps_state = "normal"
+            anaglyph_state = "disabled"
 
         for widget in (
             self.encoder_menu, self.container_menu, self.quality_menu, self.preset_menu,
@@ -736,6 +804,7 @@ class App(ctk.CTk):
             widget.configure(state=video_state)
         self.scaling_menu.configure(state=scaling_state)
         self.fps_menu.configure(state=fps_state)
+        self.anaglyph_menu.configure(state=anaglyph_state)
         self._refresh_quality_value_field()
 
 
@@ -1758,6 +1827,9 @@ class App(ctk.CTk):
             "Full SBS → Half SBS": "full_sbs_to_half_sbs",
             "Half TAB → Half SBS": "half_tab_to_half_sbs",
             "Half SBS → Full SBS": "half_sbs_to_full_sbs",
+            "Full SBS → Анаглиф": "full_sbs_to_anaglyph",
+            "Half SBS → Анаглиф": "half_sbs_to_anaglyph",
+            "Half TAB → Анаглиф": "half_tab_to_anaglyph",
             "Извлечь аудиодорожки": "extract_audio_tracks",
         }
         operation = selected_map.get(selected)
@@ -1767,6 +1839,11 @@ class App(ctk.CTk):
         # Remux не меняет геометрию, поэтому ручной выбор 2D -> TS безопасен
         # даже тогда, когда анализатор не смог определить исходный стереоформат.
         if operation in ("remux_2d_to_ts", "extract_audio_tracks"):
+            return operation
+        if operation in (
+            "full_sbs_to_anaglyph", "half_sbs_to_anaglyph", "half_tab_to_anaglyph"
+        ):
+            # Manual anaglyph choice is the user's confirmation of source layout.
             return operation
 
         if operation == "full_sbs_to_half_sbs":
@@ -1790,8 +1867,8 @@ class App(ctk.CTk):
         if messagebox.askyesno(
             "Несовпадение формата",
             f"Выбрана операция «{selected}», но анализатор определил "
-            f"«{detected_type}».\\n\\n"
-            "Продолжить обработку по выбранному алгоритму?\\n\\n"
+            f"«{detected_type}».\n\n"
+            "Продолжить обработку по выбранному алгоритму?\n\n"
             "Внимание: если исходная геометрия действительно другая, "
             "результат может быть искажён.",
             parent=self,
@@ -1987,6 +2064,7 @@ class App(ctk.CTk):
                 test_start_seconds=test_start,
                 scaling_mode=self._scaling_mode_code(),
                 fps=fps_target,
+                anaglyph_mode=self._anaglyph_mode_code(),
             )
             source = SourceInfo(
                 height=int(self.video_info.get("height", 0)),
